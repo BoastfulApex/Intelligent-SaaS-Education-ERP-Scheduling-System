@@ -1484,6 +1484,124 @@ class ScheduleViewSet(viewsets.ModelViewSet):
             'days': days_out,
         })
 
+    # ── Tayyor jadvalni Excel'dan yuklash (VAQTINCHALIK) ───────────────────
+    # Solver bilan aloqasi yo'q: butun mantiq `scheduling/schedule_import.py`
+    # da, bu yerda faqat ikkita yupqa endpoint. Keyinchalik kerak bo'lmasa —
+    # shu ikki action va o'sha fayl o'chiriladi, boshqa hech narsaga tegmaydi.
+
+    def _import_parse(self, request):
+        """Faylni o'qib, parametrlarni qaytaradi (umumiy qism)."""
+        import datetime as _dt
+        from . import schedule_import as si
+
+        f = request.FILES.get('file')
+        if not f:
+            return None, Response({'error': 'Fayl yuklanmadi ("file").'},
+                                  status=status.HTTP_400_BAD_REQUEST)
+        err = validate_upload(f, ('.xlsx', '.xls'))
+        if err:
+            return None, Response({'error': err},
+                                  status=status.HTTP_400_BAD_REQUEST)
+        try:
+            parsed = si.parse_workbook(f)
+        except Exception as e:
+            return None, Response({'error': f'Faylni o\'qib bo\'lmadi: {e}'},
+                                  status=status.HTTP_400_BAD_REQUEST)
+        if not parsed:
+            return None, Response(
+                {'error': 'Faylda jadval sahifasi topilmadi. Har bir guruh '
+                          'alohida sahifada va "Modul nomi" ustuni bo\'lishi kerak.'},
+                status=status.HTTP_400_BAD_REQUEST)
+
+        def _d(key):
+            v = (request.data.get(key) or '').strip()
+            if not v:
+                return None
+            try:
+                return _dt.date.fromisoformat(v[:10])
+            except ValueError:
+                return None
+
+        mapping = request.data.get('mapping') or {}
+        if isinstance(mapping, str):
+            import json
+            try:
+                mapping = json.loads(mapping)
+            except ValueError:
+                mapping = {}
+        mapping = {k: int(v) for k, v in mapping.items() if v}
+        return (parsed, mapping, _d('date_from'), _d('date_to')), None
+
+    @action(detail=False, methods=['post'], url_path='import-preview')
+    def import_preview(self, request):
+        """Excel'ni tahlil qiladi. HECH NARSA SAQLAMAYDI."""
+        from . import schedule_import as si
+
+        got, bad = self._import_parse(request)
+        if bad:
+            return bad
+        parsed, mapping, d_from, d_to = got
+        org = request.user.organization
+
+        if not mapping:
+            mapping = {k: v for k, v in si.suggest_groups(org, parsed).items() if v}
+        lo, hi = si.date_bounds(parsed)
+        sheets, new_subj, new_teach = si.resolve(org, parsed, mapping, d_from, d_to)
+
+        out = []
+        for sh in sheets:
+            if sh['skipped']:
+                out.append({'sheet': sh['sheet'], 'skipped': True,
+                            'rows': sh['rows'], 'group_id': None})
+                continue
+            items = sh['items']
+            out.append({
+                'sheet': sh['sheet'], 'skipped': False,
+                'group_id': sh['group'].id, 'group_name': sh['group'].name,
+                'shift_name': sh['shift'].name if sh['shift'] else None,
+                'rows': len(items),
+                'out_of_range': sh.get('out_of_range', 0),
+                'subject_ok': sum(1 for i in items if i['subject']),
+                'teacher_ok': sum(1 for i in items if i['teacher']),
+                'vacant': sum(1 for i in items if i['vacant']),
+                'errors': sh['problems'][:20],
+            })
+
+        return Response({
+            'file_from': lo, 'file_to': hi,
+            'date_from': d_from or lo, 'date_to': d_to or hi,
+            'sheets': out,
+            'groups': [{'id': g.id, 'name': g.name} for g in
+                       Group.objects.filter(organization=org).order_by('name')],
+            'new_subjects': [{'name': k, 'rows': v} for k, v in
+                             sorted(new_subj.items(), key=lambda x: -x[1])],
+            'new_teachers': [{'name': k, 'rows': v} for k, v in
+                             sorted(new_teach.items(), key=lambda x: -x[1])],
+            'conflicts': si.find_conflicts(sheets)[:50],
+            'total': sum(s.get('rows', 0) for s in out if not s['skipped']),
+        })
+
+    @action(detail=False, methods=['post'], url_path='import-commit')
+    def import_commit(self, request):
+        """Tasdiqlangan moslashtiruvni bazaga yozadi."""
+        from . import schedule_import as si
+
+        got, bad = self._import_parse(request)
+        if bad:
+            return bad
+        parsed, mapping, d_from, d_to = got
+        if not mapping:
+            return Response({'error': 'Birorta sahifaga guruh tanlanmagan.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            res = si.commit(request.user.organization, request.user,
+                            parsed, mapping, d_from, d_to)
+        except Exception as e:
+            logger.exception('Jadval importi muvaffaqiyatsiz')
+            return Response({'error': f'Saqlashda xato: {e}'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        return Response(res)
+
 
 class ScheduleEntryViewSet(viewsets.ModelViewSet):
     """
@@ -1582,33 +1700,48 @@ class LessonJournalViewSet(viewsets.ModelViewSet):
               .values('date').annotate(count=Count('id')).order_by('date'))
         return Response(list(qs))
 
+    @staticmethod
+    def _norm(name):
+        return re.sub(r"\s+", " ", (name or "").replace("\u2019", "'").replace("\u2018", "'")).strip().lower()
+
+    def _kpi_lookup(self, group, date):
+        """KPI faktlarini (id va ism bo'yicha) oladi. Xato bo'lsa (None, xabar)
+        qaytaradi — LMS tinglovchilari bor guruhda KPI o'chiq bo'lsa ham
+        jurnal ishlashi kerak (qo'lda belgilash)."""
+        try:
+            data = fetch_attendance(group.external_code, date)
+        except KPIError as e:
+            return None, str(e)
+        rows = data.get('students', [])
+        return ({
+            'by_id': {r['id']: r for r in rows},
+            'by_name': {self._norm(r.get('full_name')): r for r in rows},
+        }, None)
+
+    def _match_kpi(self, lookup, student):
+        if not lookup:
+            return None
+        return (lookup['by_id'].get(student.kpi_student_id)
+                or lookup['by_name'].get(self._norm(student.full_name)))
+
     @action(detail=True, methods=['get', 'post'], url_path='attendance')
     def attendance(self, request, pk=None):
         """
-        GET  — KPI'dan (yuz-ID + GPS) jonli davomat faktini oladi, oldin
-               saqlangan o'qituvchi tasdig'i bilan birlashtirib qaytaradi.
-        POST — o'qituvchi tasdiqlagan yakuniy ro'yxatni saqlaydi
-               (`present_ids`). Faqat dars sanasi hali TUGAMAGAN bo'lsa
-               ishlaydi (foydalanuvchi qoidasi: "yo'qlamani qayd qilish
-               faqat para o'tilishi kerak kunni oxirigacha aktiv").
+        GET  — jurnal yo'qlamasi. Guruhda LMS tinglovchilari (`Student`) bo'lsa
+               ro'yxat shulardan olinadi, KPI (yuz-ID + GPS) fakti ustiga
+               qo'shiladi; KPI xato bersa ham ro'yxat ko'rsatiladi
+               (`kpi_error` bilan). Tinglovchi yo'q bo'lsa — eski, faqat-KPI oqimi.
+        POST — o'qituvchi tasdiqlagan yakuniy ro'yxat (`present_ids`: LMS
+               tinglovchi ID'lari, tinglovchisiz guruhda KPI ID'lari). Faqat dars
+               sanasi tugamagan bo'lsa ("shu kun oxirigacha aktiv" qoidasi).
 
-        Ikkalasida ham KPI'ga so'rov yuboriladi — POST'da klient yuborgan
-        `checked_in`/`check_in_time` emas, HAR DOIM KPI'dan qayta olingan
-        qiymat saqlanadi. Faqat `marked_present` (o'qituvchining qarori)
-        klientdan keladi — aks holda klient xom faktni ham soxtalashtira
-        olardi.
+        KPI xom fakti (`checked_in_kpi`/`check_in_time`) HAR DOIM serverda KPI'dan
+        qayta olinadi — klient uni soxtalashtira olmaydi.
         """
         journal = self.get_object()
         group = journal.group
-
-        if not group.external_code:
-            return Response(
-                {'error': "Bu guruh KPI bilan bog'lanmagan (LMS'dan hali "
-                          "import qilinmagan bo'lishi mumkin)."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
         editable = timezone.localdate() <= journal.date
+        lms_students = list(group.students.all())
 
         if request.method == 'POST':
             if not editable:
@@ -1621,15 +1754,36 @@ class LessonJournalViewSet(viewsets.ModelViewSet):
             if not isinstance(present_ids, list):
                 return Response({'error': "present_ids ro'yxati kerak."},
                                status=status.HTTP_400_BAD_REQUEST)
-            present_ids = {int(i) for i in present_ids}
+            try:
+                present_ids = {int(i) for i in present_ids}
+            except (TypeError, ValueError):
+                return Response({'error': "present_ids faqat sonlardan iborat bo'lishi kerak."},
+                               status=status.HTTP_400_BAD_REQUEST)
+            now = timezone.now()
+
+            if lms_students:
+                lookup, _err = self._kpi_lookup(group, journal.date)
+                for st in lms_students:
+                    k = self._match_kpi(lookup, st)
+                    rec = (journal.attendance_records.filter(student=st).first()
+                           or (k and journal.attendance_records.filter(
+                               student__isnull=True, kpi_student_id=k['id']).first()))
+                    if rec is None:
+                        rec = LessonAttendance(journal=journal)
+                    rec.student = st
+                    rec.kpi_student_id = k['id'] if k else st.kpi_student_id
+                    rec.full_name = st.full_name[:255]
+                    rec.checked_in_kpi = bool(k and k.get('checked_in'))
+                    rec.check_in_time = (k.get('check_in_time') or None) if k else None
+                    rec.marked_present = st.id in present_ids
+                    rec.marked_at = now
+                    rec.save()
+                return Response({'saved': True})
 
             try:
                 data = fetch_attendance(group.external_code, journal.date)
             except KPIError as e:
-                return Response({'error': str(e)},
-                               status=status.HTTP_502_BAD_GATEWAY)
-
-            now = timezone.now()
+                return Response({'error': str(e)}, status=status.HTTP_502_BAD_GATEWAY)
             for s in data.get('students', []):
                 LessonAttendance.objects.update_or_create(
                     journal=journal, kpi_student_id=s['id'],
@@ -1644,11 +1798,36 @@ class LessonJournalViewSet(viewsets.ModelViewSet):
             return Response({'saved': True})
 
         # GET
+        if lms_students:
+            lookup, kpi_error = self._kpi_lookup(group, journal.date)
+            saved = {a.student_id: a for a in journal.attendance_records.filter(student__isnull=False)}
+            students = []
+            for st in lms_students:
+                k = self._match_kpi(lookup, st)
+                rec = saved.get(st.id)
+                checked_in = bool(k and k.get('checked_in'))
+                students.append({
+                    'id': st.id,
+                    'order': st.order,
+                    'full_name': st.full_name,
+                    'checked_in': checked_in,
+                    'check_in_time': (k.get('check_in_time') if k else None),
+                    'building': (k.get('building') if k else None),
+                    'late_minutes': (k.get('late_minutes', 0) if k else 0),
+                    'marked_present': rec.marked_present if rec else checked_in,
+                })
+            return Response({
+                'group_name': group.name,
+                'date': journal.date.isoformat(),
+                'editable': editable,
+                'kpi_error': kpi_error,
+                'students': students,
+            })
+
         try:
             data = fetch_attendance(group.external_code, journal.date)
         except KPIError as e:
             return Response({'error': str(e)}, status=status.HTTP_502_BAD_GATEWAY)
-
         saved = {a.kpi_student_id: a for a in journal.attendance_records.all()}
         students = []
         for s in data.get('students', []):
@@ -1660,18 +1839,279 @@ class LessonJournalViewSet(viewsets.ModelViewSet):
                 'check_in_time': s.get('check_in_time'),
                 'building': s.get('building'),
                 'late_minutes': s.get('late_minutes', 0),
-                # O'qituvchi hali hech narsa tasdiqlamagan bo'lsa, KPI
-                # faktiga qarab boshlang'ich holat TAKLIF qilinadi (checked_in
-                # -> present) — bu faqat UI'dagi default, saqlanmaguncha
-                # yakuniy qaror emas.
                 'marked_present': rec.marked_present if rec else bool(s['checked_in']),
             })
         return Response({
             'group_name': data.get('group_name', group.name),
             'date': journal.date.isoformat(),
             'editable': editable,
+            'kpi_error': None,
             'students': students,
         })
+
+    # ── Jurnal varag'i (qog'oz jurnalning elektron ko'rinishi) ───────────────
+
+    # Bitta para = 2 akademik soat (qog'oz jurnalda "Soat: 2").
+    HOURS_PER_PARA = 2
+
+    def _sheet_scope(self, request):
+        """Jurnal yozuvlari doirasi: o'qituvchi — faqat o'ziniki; tekshiruvchi
+        rollar — tashkilot bo'yicha (dept_manager — faqat o'z kafedrasi);
+        boshqalar — hech narsa."""
+        user = request.user
+        base = LessonJournal.objects.select_related(
+            'group', 'subject', 'para', 'teacher__user')
+        if user.role == 'teacher':
+            t = getattr(user, 'teacher_profile', None)
+            return base.filter(teacher=t) if t else base.none()
+        if user.role in ('super_admin', 'org_admin', 'edu_admin', 'methodist'):
+            return base.filter(group__organization=user.organization)
+        if user.role == 'dept_manager':
+            return base.filter(group__organization=user.organization,
+                               teacher__department__manager=user)
+        return base.none()
+
+    @staticmethod
+    def _teacher_name(t):
+        return (t.user.get_full_name() or t.user.username) if t else ''
+
+    @action(detail=False, methods=['get'], url_path='sheets')
+    def sheets(self, request):
+        """Guruh + fan bo'yicha jurnallar ro'yxati (tekshiruvchi uchun):
+        nechta dars rejalashtirilgan / mavzu kiritilgan, o'qituvchilar."""
+        qs = self._sheet_scope(request)
+        if v := request.query_params.get('group'):
+            qs = qs.filter(group_id=v)
+        agg = {}
+        for j in qs:
+            key = (j.group_id, j.subject_id)
+            e = agg.setdefault(key, {
+                'group': j.group_id, 'group_name': j.group.name,
+                'subject': j.subject_id, 'subject_name': j.subject.name,
+                'lessons': 0, 'filled': 0, 'teachers': set(),
+                'first_date': j.date, 'last_date': j.date,
+            })
+            e['lessons'] += 1
+            e['filled'] += 1 if j.status == LessonJournal.Status.DONE else 0
+            e['teachers'].add(self._teacher_name(j.teacher))
+            e['first_date'] = min(e['first_date'], j.date)
+            e['last_date'] = max(e['last_date'], j.date)
+        out = []
+        for e in agg.values():
+            e['teachers'] = sorted(e['teachers'])
+            e['first_date'] = e['first_date'].isoformat()
+            e['last_date'] = e['last_date'].isoformat()
+            out.append(e)
+        out.sort(key=lambda e: (e['group_name'], e['subject_name']))
+        return Response(out)
+
+    @action(detail=False, methods=['get'], url_path='sheet')
+    def sheet(self, request):
+        """Bitta (guruh, fan) uchun to'liq jurnal varag'i: tinglovchilar,
+        dars ustunlari (sana), davomat matritsasi, o'qituvchi mavzu jadvali.
+        `?group=<id>&subject=<id>`."""
+        gid, sid = request.query_params.get('group'), request.query_params.get('subject')
+        if not gid or not sid:
+            return Response({'error': "group va subject parametrlari kerak."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        journals = list(self._sheet_scope(request)
+                        .filter(group_id=gid, subject_id=sid)
+                        .order_by('date', 'para__order'))
+        if not journals:
+            return Response({'error': "Bu guruh va fan bo'yicha jurnal topilmadi."},
+                            status=status.HTTP_404_NOT_FOUND)
+        group, subject = journals[0].group, journals[0].subject
+
+        students = list(group.students.all())
+        att = {}
+        for a in LessonAttendance.objects.filter(journal__in=journals, student__isnull=False):
+            att.setdefault(a.student_id, {})[a.journal_id] = {
+                'present': a.marked_present, 'kpi': a.checked_in_kpi}
+
+        lessons = [{
+            'id': j.id,
+            'date': j.date.isoformat(),
+            'para_name': j.para.name,
+            'start_time': j.para.start_time.strftime('%H:%M'),
+            'end_time': j.para.end_time.strftime('%H:%M'),
+            'lesson_type': j.lesson_type,
+            'lesson_type_display': j.get_lesson_type_display(),
+            'hours': self.HOURS_PER_PARA,
+            'topic': j.topic,
+            'status': j.status,
+            'filled_at': j.filled_at.isoformat() if j.filled_at else None,
+            'teacher': self._teacher_name(j.teacher),
+            'attendance_taken': any(j.id in att.get(st.id, {}) for st in students),
+        } for j in journals]
+
+        return Response({
+            'group': {'id': group.id, 'name': group.name,
+                      'start_date': group.start_date, 'end_date': group.end_date},
+            'subject': {'id': subject.id, 'name': subject.name},
+            'teachers': sorted({l['teacher'] for l in lessons}),
+            'total_hours': sum(l['hours'] for l in lessons),
+            'students': [{
+                'id': st.id, 'order': st.order, 'full_name': st.full_name,
+                'birth_year': st.birth_year, 'education': st.education,
+                'specialty': st.specialty, 'position': st.position,
+                'region': st.region, 'workplace': st.workplace,
+                'order_number': st.order_number,
+                'experience_total': st.experience_total,
+                'experience_pedagogic': st.experience_pedagogic,
+                'note': st.note,
+                'attendance': att.get(st.id, {}),
+            } for st in students],
+            'lessons': lessons,
+        })
+
+
+    @action(detail=False, methods=['get'], url_path='modules')
+    def modules(self, request):
+        """Qog'ozdagi "Modul darslari ro'yxati" — guruhning o'quv rejasidan
+        (`Curriculum.get_active_for_date`, guruh boshlanish sanasi va o'qitish
+        turi bo'yicha): bloklar, modullar, soat, biriktirilgan o'qituvchi.
+        `?group=<id>`. Modulga 2 sahifa ajratiladi (`?start_page=` dan boshlab).
+        Ko'rish huquqi: tekshiruvchi rollar — o'z tashkiloti guruhlari; o'qituvchi
+        va dept_manager — faqat o'z jurnali bor guruhlar."""
+        from academic.models import Group, Curriculum
+
+        gid = request.query_params.get('group')
+        if not gid:
+            return Response({'error': "group parametri kerak."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        user = request.user
+        if user.role in ('super_admin', 'org_admin', 'edu_admin', 'methodist'):
+            group = Group.objects.filter(id=gid, organization=user.organization).first()
+        else:
+            ok = self._sheet_scope(request).filter(group_id=gid).exists()
+            group = Group.objects.filter(id=gid).first() if ok else None
+        if not group:
+            return Response({'error': "Guruh topilmadi."}, status=status.HTTP_404_NOT_FOUND)
+        if not group.major_id:
+            return Response({'error': f"'{group.name}' guruhiga yo'nalish biriktirilmagan — "
+                                      "avval Guruhlar bo'limida yo'nalishni tanlang."},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        curriculum = Curriculum.get_active_for_date(
+            group.major, group.start_date or timezone.localdate(),
+            delivery_mode=group.delivery_mode,
+            queryset=Curriculum.objects.prefetch_related('blocks__subjects__subject'),
+        )
+        if not curriculum:
+            return Response({'error': f"'{group.major.name}' yo'nalishi uchun o'quv reja topilmadi. "
+                                      "Avval O'quv reja bo'limida Excel yuklang."},
+                            status=status.HTTP_404_NOT_FOUND)
+
+        assigned = {
+            gs.curriculum_subject_id: gs
+            for gs in GroupSubject.objects.filter(group=group)
+            .select_related('teacher__user')
+        }
+        try:
+            page = max(1, int(request.query_params.get('start_page') or 1))
+        except ValueError:
+            page = 1
+
+        blocks, total = [], 0
+        for blk in curriculum.blocks.all():
+            items, block_hours, number = [], 0, 0
+            for cs in blk.subjects.all():
+                number += 1
+                gs = assigned.get(cs.id)
+                items.append({
+                    'number': f"{blk.order}.{number}",
+                    'curriculum_subject': cs.id,
+                    'subject': cs.subject_id,
+                    'name': cs.subject.name,
+                    'hours': cs.grand_total_hours,
+                    'teacher': self._teacher_name(gs.teacher) if gs and gs.teacher else '',
+                    'vacant': bool(gs and gs.is_vacant),
+                    'pages': f"{page} - {page + 1}",
+                })
+                page += 2
+                block_hours += cs.grand_total_hours
+            total += block_hours
+            blocks.append({'order': blk.order, 'name': blk.name, 'hours': block_hours,
+                           'subjects': items})
+        return Response({
+            'group': {'id': group.id, 'name': group.name},
+            'curriculum': {'id': curriculum.id, 'name': curriculum.name},
+            'total_hours': total,
+            'blocks': blocks,
+        })
+
+    @action(detail=False, methods=['get'], url_path='sheet-excel')
+    def sheet_excel(self, request):
+        """Jurnal varag'ini Excel qilib beradi (3 varaq: Tinglovchilar,
+        Davomat, Mavzular). `?group=<id>&subject=<id>` — `sheet` bilan bir xil
+        doira va ruxsat."""
+        resp = self.sheet(request)
+        if resp.status_code != 200:
+            return resp
+        d = resp.data
+        wb = openpyxl.Workbook()
+        bold = Font(bold=True)
+        head_fill = PatternFill('solid', fgColor='DCE6F1')
+        thin = Side(style='thin', color='999999')
+        border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+        def fill_sheet(ws, header, rows):
+            ws.append([f"Modul: {d['subject']['name']}"])
+            ws.append([f"Guruh: {d['group']['name']}", f"O'qituvchi: {', '.join(d['teachers'])}",
+                       f"Jami soat: {d['total_hours']}"])
+            ws.append([])
+            ws.append(header)
+            for c in ws[4]:
+                c.font, c.fill, c.border = bold, head_fill, border
+                c.alignment = Alignment(wrap_text=True, vertical='center', horizontal='center')
+            for r in rows:
+                ws.append(r)
+            for row in ws.iter_rows(min_row=5, max_row=ws.max_row):
+                for c in row:
+                    c.border = border
+            ws['A1'].font = bold
+            for col in ws.columns:
+                width = max((len(str(c.value)) for c in col[3:] if c.value is not None), default=6)
+                ws.column_dimensions[col[0].column_letter].width = min(max(width + 2, 6), 45)
+
+        ws = wb.active
+        ws.title = 'Tinglovchilar'
+        fill_sheet(ws, ['T/r', 'Familiyasi va ismi', "Tug'ilgan yili", "Ma'lumoti",
+                        "Diplom bo'yicha mutaxassisligi", 'Lavozimi', 'Viloyati', 'Ish joyi',
+                        'Buyruq raqami', 'Staj (umumiy)', 'Staj (ped.)', 'Izoh'],
+                   [[st['order'], st['full_name'], st['birth_year'], st['education'],
+                     st['specialty'], st['position'], st['region'], st['workplace'],
+                     st['order_number'], st['experience_total'],
+                     st['experience_pedagogic'], st['note']] for st in d['students']])
+
+        ws = wb.create_sheet('Davomat')
+        lessons = d['lessons']
+        rows = []
+        for st in d['students']:
+            row = [st['order'], st['full_name']]
+            for l in lessons:
+                a = st['attendance'].get(l['id']) or st['attendance'].get(str(l['id']))
+                row.append('' if not l['attendance_taken'] or not a
+                           else ('+' if a['present'] else '-'))
+            rows.append(row)
+        fill_sheet(ws, ['T/r', 'Tinglovchining familiyasi, ismi',
+                        *[f"{l['date'][8:10]}.{l['date'][5:7]} {l['para_name']}" for l in lessons]],
+                   rows)
+
+        ws = wb.create_sheet('Mavzular')
+        fill_sheet(ws, ['Sana', 'Soat', "Mashg'ulot shakli", "O'tilgan mavzu",
+                        "Professor-o'qituvchi", 'Imzo'],
+                   [[f"{l['date'][8:10]}.{l['date'][5:7]}.{l['date'][:4]}", l['hours'],
+                     l['lesson_type_display'], l['topic'], l['teacher'],
+                     'Imzolangan' if l['status'] == 'done' else ''] for l in lessons])
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        out = HttpResponse(
+            buf.getvalue(),
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        out['Content-Disposition'] = 'attachment; filename="jurnal.xlsx"'
+        return out
 
 
 class SubstitutionViewSet(viewsets.ModelViewSet):

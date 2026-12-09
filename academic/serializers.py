@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from .models import (Major, Subject, Curriculum, CurriculumBlock,
                      CurriculumSubject, Group, Shift, Para, GroupAssignment,
-                     GroupDayAssignment)
+                     GroupDayAssignment, Student)
 
 
 class MajorSerializer(serializers.ModelSerializer):
@@ -160,3 +160,18 @@ class GroupDayAssignmentSerializer(serializers.ModelSerializer):
         model  = GroupDayAssignment
         fields = ['id', 'group', 'date', 'shift', 'shift_name', 'building', 'building_name']
         read_only_fields = ['id']
+
+class StudentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Student
+        fields = ['id', 'group', 'order', 'full_name', 'birth_year', 'education',
+                  'specialty', 'position', 'region', 'workplace', 'order_number',
+                  'experience_total', 'experience_pedagogic', 'note',
+                  'kpi_student_id']
+        read_only_fields = ['id']
+
+    def validate_group(self, group):
+        user = self.context['request'].user
+        if group.organization_id != user.organization_id:
+            raise serializers.ValidationError("Bu guruh sizning tashkilotingizga tegishli emas.")
+        return group

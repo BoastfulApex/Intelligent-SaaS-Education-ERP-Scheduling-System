@@ -109,7 +109,7 @@ def connect_all():
     from organizations.models import Organization, Building, Room, Department
     from academic.models import (
         Major, Subject, Curriculum, CurriculumBlock, CurriculumSubject,
-        Group, Shift, Para, GroupDayAssignment,
+        Group, Shift, Para, GroupDayAssignment, Student,
     )
     from accounts.models import User
     from .models import (
@@ -133,6 +133,7 @@ def connect_all():
     register_audit(Shift)
     register_audit(Para, org_path='shift.organization')
     register_audit(GroupDayAssignment, org_path='group.organization')
+    register_audit(Student, org_path='group.organization')
 
     # accounts
     register_audit(User)

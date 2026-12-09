@@ -470,3 +470,41 @@ class GroupDayAssignment(models.Model):
 
     def __str__(self):
         return f"{self.group} | {self.date} | {self.shift} | {self.building}"
+
+class Student(models.Model):
+    """
+    Tinglovchi — qog'oz jurnaldagi "Tinglovchilar" sahifasining elektron
+    ko'rinishi (F.I.Sh., tug'ilgan yil, ma'lumoti, mutaxassisligi, lavozimi,
+    viloyat, ish joyi, buyruq raqami, staj).
+
+    Avval LMS'da tinglovchi modeli yo'q edi (`Group.student_count` faqat son,
+    tinglovchilar faqat KPI'da). Endi jurnalni qog'ozdagidek ko'rsatish uchun
+    ro'yxat LMS'da saqlanadi. `kpi_student_id` — KPI'dagi tinglovchiga
+    ishora (bo'lsa), yuz-ID davomatini shu orqali moslaymiz.
+    """
+    group = models.ForeignKey(Group, on_delete=models.CASCADE,
+                              related_name='students', verbose_name="Guruh")
+    order = models.PositiveIntegerField(default=0, verbose_name="T/r")
+    full_name = models.CharField(max_length=255, verbose_name="Familiyasi va ismi")
+    birth_year = models.PositiveIntegerField(null=True, blank=True, verbose_name="Tug'ilgan yili")
+    education = models.CharField(max_length=100, blank=True, default='', verbose_name="Ma'lumoti")
+    specialty = models.CharField(max_length=255, blank=True, default='',
+                                 verbose_name="Diplom bo'yicha mutaxassisligi")
+    position = models.CharField(max_length=255, blank=True, default='', verbose_name="Lavozimi")
+    region = models.CharField(max_length=100, blank=True, default='', verbose_name="Viloyati")
+    workplace = models.CharField(max_length=255, blank=True, default='', verbose_name="Ish joyi")
+    order_number = models.CharField(max_length=100, blank=True, default='', verbose_name="Buyruq raqami")
+    experience_total = models.PositiveIntegerField(null=True, blank=True, verbose_name="Ish staji (umumiy)")
+    experience_pedagogic = models.PositiveIntegerField(null=True, blank=True, verbose_name="Ish staji (ped.)")
+    note = models.CharField(max_length=255, blank=True, default='', verbose_name="Izoh")
+    kpi_student_id = models.PositiveIntegerField(null=True, blank=True, db_index=True,
+                                                 verbose_name="KPI tinglovchi ID")
+
+    class Meta:
+        db_table = 'students'
+        verbose_name = "Tinglovchi"
+        verbose_name_plural = "Tinglovchilar"
+        ordering = ['group_id', 'order', 'id']
+
+    def __str__(self):
+        return f"{self.full_name} ({self.group})"

@@ -9,12 +9,13 @@ from rest_framework.parsers import MultiPartParser, FormParser
 from django.db import transaction
 from .models import (Major, Subject, Curriculum, CurriculumBlock,
                      CurriculumSubject, Group, Shift, Para, GroupAssignment,
-                     GroupDayAssignment)
+                     GroupDayAssignment, Student)
 from .serializers import (MajorSerializer, SubjectSerializer,
                            CurriculumSerializer, CurriculumBlockSerializer,
                            CurriculumSubjectSerializer, GroupSerializer,
                            ShiftSerializer, ParaSerializer,
-                           GroupAssignmentSerializer, GroupDayAssignmentSerializer)
+                           GroupAssignmentSerializer, GroupDayAssignmentSerializer,
+                           StudentSerializer)
 from config.uploads import validate_upload
 from permissions import (
     IsEduAdmin, IsOrgAdmin, IsOrgAdminOrReadOnly, IsEduAdminOrReadOnly,
@@ -938,3 +939,156 @@ class GroupDayAssignmentViewSet(viewsets.ModelViewSet):
         ).delete()
 
         return Response({'deleted': deleted})
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  TINGLOVCHILAR (qog'oz jurnalning "Tinglovchilar" sahifasi)
+# ──────────────────────────────────────────────────────────────────────────────
+
+# Excel sarlavhasini so'zlarga bo'lib moslash (aynan moslik talab qilinmaydi —
+# errors.md, 4-turkum). Tartib muhim: aniqroq kalitlar oldinda.
+_STUDENT_COLS = [
+    ('experience_pedagogic', ('ped',)),
+    ('experience_total', ('staj', 'umum')),
+    ('birth_year', ('tug',)),
+    ('specialty', ('mutaxassis', 'diplom')),
+    ('education', ("ma'lumot", 'malumot', "ma\u2019lumot")),
+    ('position', ('lavozim',)),
+    ('region', ('viloyat',)),
+    ('workplace', ('ish joyi', 'joyi')),
+    ('order_number', ('buyruq',)),
+    ('full_name', ('familiya', 'f.i', 'ism')),
+    ('note', ('izoh',)),
+]
+_STUDENT_POSITIONAL = ['order', 'full_name', 'birth_year', 'education', 'specialty',
+                       'position', 'region', 'workplace', 'order_number',
+                       'experience_total', 'experience_pedagogic', 'note']
+_STUDENT_INT = {'birth_year', 'experience_total', 'experience_pedagogic'}
+
+
+def _student_int(v, field=''):
+    """Katakdan son oladi. Tug'ilgan yil uchun "22.07.1986" kabi sanadan ham
+    4 xonali yilni ajratadi (oddiy birinchi son 22 bo'lib qolardi)."""
+    if v is None:
+        return None
+    text = str(v)
+    if field == 'birth_year':
+        m = re.search(r'(?<!\d)(?:19|20)\d{2}(?!\d)', text)
+        if m:
+            return int(m.group())
+    m = re.search(r'\d+', text)
+    return int(m.group()) if m else None
+
+
+def _map_student_header(row):
+    """Sarlavha qatoridagi har bir katakni maydon nomiga moslaydi."""
+    mapping = {}
+    for idx, cell in enumerate(row):
+        text = str(cell).strip().lower() if cell is not None and str(cell) != 'nan' else ''
+        if not text:
+            continue
+        if text in ('t/r', 'tr', '№', 'no'):
+            mapping[idx] = 'order'
+            continue
+        for field, keys in _STUDENT_COLS:
+            if field in mapping.values():
+                continue
+            if any(k in text for k in keys):
+                mapping[idx] = field
+                break
+    return mapping
+
+
+class StudentViewSet(viewsets.ModelViewSet):
+    """
+    Tinglovchilar. Filtr: `?group=<id>`. Pagination yo'q (guruhda ~30 ta,
+    `page_size` tuzog'i — errors.md 1-turkum).
+    Excel import: POST /students/upload/ (group, file, replace=true|false).
+    """
+    serializer_class = StudentSerializer
+    permission_classes = [IsEduAdminWriteMethodistRead]
+    pagination_class = None
+    parser_classes = [MultiPartParser, FormParser, *viewsets.ModelViewSet.parser_classes]
+
+    def get_permissions(self):
+        if (self.request.method in SAFE_METHODS
+                and self.request.user.is_authenticated
+                and self.request.user.role == 'dept_manager'):
+            return [IsAuthenticated()]
+        return super().get_permissions()
+
+    def get_queryset(self):
+        qs = Student.objects.filter(
+            group__organization=self.request.user.organization
+        ).select_related('group')
+        if g := self.request.query_params.get('group'):
+            qs = qs.filter(group_id=g)
+        return qs
+
+    @action(detail=False, methods=['post'], url_path='upload')
+    def upload(self, request):
+        file = request.FILES.get('file')
+        group_id = request.data.get('group')
+        if not file or not group_id:
+            return Response({'error': "Guruh va Excel fayl kerak."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            group = Group.objects.get(id=group_id, organization=request.user.organization)
+        except (Group.DoesNotExist, ValueError):
+            return Response({'error': "Guruh topilmadi."}, status=status.HTTP_404_NOT_FOUND)
+        if err := validate_upload(file, ('.xlsx', '.xls')):
+            return Response({'error': err}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            df = pd.read_excel(file, header=None, dtype=object)
+        except Exception:
+            return Response({'error': "Excel faylni o'qib bo'lmadi."},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        # Sarlavha qatorini topish: birinchi 15 qator ichida "familiya"/"f.i.sh" bor qator
+        header_idx, mapping = None, {}
+        for i in range(min(15, len(df))):
+            m = _map_student_header(df.iloc[i].tolist())
+            if 'full_name' in m.values():
+                header_idx, mapping = i, m
+                break
+        if header_idx is None:
+            header_idx = -1
+            mapping = {i: f for i, f in enumerate(_STUDENT_POSITIONAL)}
+
+        rows, skipped = [], []
+        for ridx in range(header_idx + 1, len(df)):
+            raw = df.iloc[ridx].tolist()
+            data = {}
+            for col, field in mapping.items():
+                if col >= len(raw):
+                    continue
+                v = raw[col]
+                if v is None or str(v) == 'nan':
+                    continue
+                data[field] = _student_int(v, field) if field in _STUDENT_INT else str(v).strip()
+            name = data.get('full_name')
+            if not name:
+                if any(str(x) != 'nan' and x is not None for x in raw):
+                    skipped.append(f"{ridx + 1}-qator: F.I.Sh. bo'sh")
+                continue
+            data.pop('order', None)
+            rows.append(data)
+
+        if not rows:
+            return Response({'error': "Faylda tinglovchi topilmadi.", 'skipped': skipped},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        replace = str(request.data.get('replace', 'true')).lower() != 'false'
+        with transaction.atomic():
+            start = 0
+            if replace:
+                group.students.all().delete()
+            else:
+                start = group.students.count()
+            Student.objects.bulk_create([
+                Student(group=group, order=start + n, **d)
+                for n, d in enumerate(rows, start=1)
+            ])
+            group.student_count = group.students.count()
+            group.save(update_fields=['student_count'])
+        return Response({'created': len(rows), 'skipped': skipped})

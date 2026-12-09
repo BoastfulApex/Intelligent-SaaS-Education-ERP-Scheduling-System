@@ -508,7 +508,13 @@ class LessonAttendance(models.Model):
         LessonJournal, on_delete=models.CASCADE,
         related_name='attendance_records', verbose_name="Dars jurnali"
     )
-    kpi_student_id = models.PositiveIntegerField(verbose_name="KPI tinglovchi ID")
+    # LMS tinglovchisi (jurnal qog'ozdagidek ko'rinishi uchun). `kpi_student_id`
+    # endi ixtiyoriy: KPI'da yo'q tinglovchi ham qo'lda belgilanishi mumkin.
+    student = models.ForeignKey(
+        'academic.Student', on_delete=models.CASCADE, null=True, blank=True,
+        related_name='attendance_records', verbose_name="Tinglovchi"
+    )
+    kpi_student_id = models.PositiveIntegerField(null=True, blank=True, verbose_name="KPI tinglovchi ID")
     full_name       = models.CharField(max_length=255, verbose_name="F.I.Sh.")
     # Xom KPI fakti — faqat ma'lumot uchun, o'qituvchi qarorini almashtirmaydi
     checked_in_kpi  = models.BooleanField(default=False, verbose_name="KPI'da qayd (xom fakt)")
@@ -522,6 +528,9 @@ class LessonAttendance(models.Model):
         verbose_name = "Davomat"
         verbose_name_plural = "Davomat"
         unique_together = ['journal', 'kpi_student_id']
+        constraints = [
+            models.UniqueConstraint(fields=['journal', 'student'], name='uniq_attendance_journal_student'),
+        ]
 
     def __str__(self):
         return f"{self.full_name} — {self.journal}"
