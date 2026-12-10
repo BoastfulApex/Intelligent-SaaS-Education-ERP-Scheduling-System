@@ -1503,7 +1503,7 @@ class ScheduleViewSet(viewsets.ModelViewSet):
             return None, Response({'error': err},
                                   status=status.HTTP_400_BAD_REQUEST)
         try:
-            parsed = si.parse_workbook(f)
+            parsed = si.parse_workbook_cached(f)
         except Exception as e:
             return None, Response({'error': f'Faylni o\'qib bo\'lmadi: {e}'},
                                   status=status.HTTP_400_BAD_REQUEST)

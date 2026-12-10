@@ -19,9 +19,11 @@ O'lchangan moslik (1476 qator, 21 guruh sheeti): sana 100%, vaqt→para 100%,
 fan nomi 91%, o'qituvchi 69% aniq. Qolgani yaratiladi yoki o'tkazib yuboriladi.
 """
 import re
+import hashlib
 import datetime
 
 import pandas as pd
+from django.core.cache import caches
 from django.db import transaction
 
 from academic.models import Group, Para, Shift, Subject
@@ -178,6 +180,26 @@ def parse_workbook(file):
         if rows:
             out.append({'sheet': name, 'rows': rows, 'times': sorted(times)})
     return out
+
+
+def parse_workbook_cached(file):
+    """`parse_workbook` + kesh (fayl mazmuni xeshi bo'yicha, 1 soat).
+
+    Sahifa har bir guruh tanlanganda faylni qayta yuboradi — katta faylni har
+    safar qaytadan o'qish bir necha soniya oladi. Kesh diskda (`CACHES['import']`),
+    chunki gunicorn workerlari xotirani bo'lishmaydi.
+    """
+    digest = hashlib.sha256()
+    for chunk in file.chunks():
+        digest.update(chunk)
+    file.seek(0)
+    key = f'import:{digest.hexdigest()}'
+    cache = caches['import']
+    parsed = cache.get(key)
+    if parsed is None:
+        parsed = parse_workbook(file)
+        cache.set(key, parsed)
+    return parsed
 
 
 # ── 2-bosqich: bazaga moslash ──────────────────────────────────────────────

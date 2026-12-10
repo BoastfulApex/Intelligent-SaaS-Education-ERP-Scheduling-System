@@ -204,3 +204,13 @@ if not DEBUG:
     X_FRAME_OPTIONS = 'DENY'
 
     CSRF_TRUSTED_ORIGINS = env.list('CSRF_TRUSTED_ORIGINS', default=[])
+CACHES = {
+    'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'},
+    # Excel import: o'qilgan fayl keshi (workerlar o'rtasida umumiy bo'lishi uchun diskda)
+    'import': {
+        'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+        'LOCATION': BASE_DIR / '.cache' / 'import',
+        'TIMEOUT': 3600,
+        'OPTIONS': {'MAX_ENTRIES': 20},
+    },
+}

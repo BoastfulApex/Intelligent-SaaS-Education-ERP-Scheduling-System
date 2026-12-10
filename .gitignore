@@ -177,3 +177,5 @@ test_data_dev/
 # Claude Code — CLAUDE.md va .claude/ repo bilan birga yuradi (jamoaviy xotira).
 # Faqat shaxsiy sozlamalar ignore qilinadi.
 .claude/settings.local.json
+
+.cache/
